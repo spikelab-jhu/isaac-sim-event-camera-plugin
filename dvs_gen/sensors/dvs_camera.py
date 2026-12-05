@@ -131,8 +131,8 @@ class DVSCameraCfg(CameraCfg):
 
     Instantiates a normal Isaac Lab ``Camera`` (``class_type`` is inherited), but
     in :meth:`__post_init__` ensures the annotators the DVS pipeline needs are
-    present. Set ``enable_warp=False`` to drop the depth annotator (depth is only
-    used to resolve occlusion during motion-vector warp).
+    present. Set ``enable_warp=False`` to drop the motion-vector and depth annotators,
+    which are used only by the warp.
     """
 
     #: DVS contrast threshold (log-intensity change that fires an event).
@@ -159,15 +159,21 @@ class DVSCameraCfg(CameraCfg):
     #:     from dvs_gen.io import MotionBlurCfg
     #:     DVSCameraCfg(..., motion_blur=MotionBlurCfg(exposure_ms=20.0))
     motion_blur: MotionBlurCfg | None = None
+    #: Max events per pixel per frame (0 = no cap).
+    max_events: int = 9
+    #: Spread each frame's events uniformly over the frame interval.
+    time_jitter: bool = True
+    #: Warp collision mode: ``"softmax"`` (depth-weighted blend) or ``"direct"`` (nearest-depth z-buffer).
+    warp_mode: str = "softmax"
 
     def __post_init__(self):
         # CameraCfg / its bases may define __post_init__; honour it.
         parent_post = getattr(super(), "__post_init__", None)
         if callable(parent_post):
             parent_post()
-        required = ["rgb", "motion_vectors"]
-        if self.enable_warp:
-            required.append(DEPTH_ANNOTATOR)
+        required = ["rgb"]
+        if self.enable_warp:                       # motion vectors and depth, for warping
+            required += ["motion_vectors", DEPTH_ANNOTATOR]
         if self.event_source == "hdr":
             required.append("HdrColor")
         dt = list(self.data_types) if self.data_types else []
@@ -195,13 +201,14 @@ class DVSCamera:
     def __init__(self, scene, names, recorder, processors, *,
                  enable_warp=True, composite="b_primary", depth_key=DEPTH_ANNOTATOR,
                  margin=(0, 0, 0, 0), event_source="ldr", blur_cfgs=None, hole_fill=None,
-                 mv_dilate=0):
+                 mv_dilate=0, warp_mode="softmax"):
         self.scene = scene
         self.names = list(names)
         self.recorder = recorder
         self.procs = list(processors)
         self.enable_warp = enable_warp
         self.composite = composite
+        self.warp_mode = warp_mode                 # "softmax" or "direct"
         self.depth_key = depth_key
         # "ldr" = tone-mapped rgb; "hdr" = linear HdrColor (physically correct events).
         # In "hdr" mode the whole warp/event/video path runs on the HDR buffer and
@@ -230,7 +237,8 @@ class DVSCamera:
     def from_scene(cls, scene, names=("cam0", "cam1"), *, out_dir="/tmp/dvs_dataset",
                    threshold=None, composite="b_primary", enable_warp=True,
                    group_prefix="DVS", margin=(0, 0, 0, 0), compression="gzip",
-                   event_source=None, hole_fill=None, mv_dilate=0, antialiasing="Off"):
+                   event_source=None, hole_fill=None, mv_dilate=0, antialiasing="Off",
+                   time_jitter=None, max_events=None, warp_mode=None):
         """Build a recorder + one processor per camera and wrap ``scene``'s cameras.
 
         ``names`` are the camera keys in the scene (``scene[name]``); the events
@@ -268,6 +276,11 @@ class DVSCamera:
                for n in names}
         if event_source is None:
             event_source = getattr(getattr(scene[names[0]], "cfg", None), "event_source", "ldr")
+        # default: cam0's cfg.warp_mode
+        if warp_mode is None:
+            warp_mode = getattr(getattr(scene[names[0]], "cfg", None), "warp_mode", "softmax")
+        if warp_mode == "direct":
+            print("[DVSCamera] warp_mode=direct", flush=True)
         if event_source == "hdr":
             print(f"\033[32m[DVSCamera] event_source=hdr (linear HDR)\033[0m", flush=True)  # green
         else:
@@ -279,12 +292,21 @@ class DVSCamera:
         import dataclasses
         procs = []
         for i, n in enumerate(names):
-            ncfg = getattr(getattr(scene[n], "cfg", None), "noise", None)
+            cam_cfg = getattr(scene[n], "cfg", None)
+            ncfg = getattr(cam_cfg, "noise", None)
             nm = DVSNoiseModel(dataclasses.replace(ncfg, seed=ncfg.seed + i), thr[n]) if ncfg is not None else None
             if nm is not None:
                 print(f"\033[33m[DVSCamera] {n}: sensor noise ON "
                       f"(mismatch + background/leak/shot + hot + refractory)\033[0m", flush=True)
-            procs.append(BatchedMultiCamProcessor(recorder, f"{group_prefix}/{n}", thr[n], noise=nm))
+            # per-camera cfg values unless set in from_scene
+            tj = time_jitter if time_jitter is not None else getattr(cam_cfg, "time_jitter", False)
+            me = max_events if max_events is not None else getattr(cam_cfg, "max_events", 0)
+            procs.append(BatchedMultiCamProcessor(recorder, f"{group_prefix}/{n}", thr[n], noise=nm,
+                                                  time_jitter=tj, max_events=me))
+            if tj:
+                print(f"[DVSCamera] {n}: time_jitter on", flush=True)
+            if me > 0:
+                print(f"[DVSCamera] {n}: max_events={me}", flush=True)
         # config-driven motion blur: EACH camera reads its OWN MotionBlurCfg (None = off).
         blur_cfgs = {}
         for n in names:
@@ -302,7 +324,7 @@ class DVSCamera:
         return cls(scene, names, recorder, procs,
                    enable_warp=enable_warp, composite=composite, margin=margin,
                    event_source=event_source, blur_cfgs=blur_cfgs, hole_fill=hole_fill,
-                   mv_dilate=mv_dilate)
+                   mv_dilate=mv_dilate, warp_mode=warp_mode)
 
     def _crop(self, x):
         return crop_margin(x, self.margin)
@@ -328,7 +350,7 @@ class DVSCamera:
                 rgb = o["HdrColor"][..., :3].float().clone()   # linear radiance -> correct log-intensity
             else:
                 rgb = o["rgb"].float().clone()                 # tone-mapped LDR
-            mv = torch.nan_to_num(o["motion_vectors"][..., :2].float())
+            mv = torch.nan_to_num(o["motion_vectors"][..., :2].float()) if self.enable_warp else None
             depth = self._depth(o) if self.enable_warp else None
             snap[name] = (rgb, mv, depth)
         return snap
@@ -413,8 +435,10 @@ class DVSCamera:
         hf = self.hole_fill
         if hf == "bg":                             # auto: brightest value = uniform bright backdrop
             hf = float(max(A.max(), B.max()))
+        elif hf == "green":                        # paint holes green
+            hf = [0.0, float(max(A.max(), B.max())), 0.0]
         mids = bidir_warp_gap(A, B, mvA, mvB, K, self.composite, depthA=dA, depthB=dB,
-                              hole_fill=hf, mv_dilate=self.mv_dilate)
+                              hole_fill=hf, mv_dilate=self.mv_dilate, warp_mode=self.warp_mode)
         for i in range(K - 1):
             t = t0 + (i + 1) * dt_fine
             frame_dict = {}
@@ -470,6 +494,37 @@ class DVSCamera:
             blur_cb(out)
 
     # ── lifecycle ─────────────────────────────────────────────
+    def set_threshold(self, value):
+        for p in self.procs:
+            p.threshold = value
+            if p.noise is not None:
+                p.noise.threshold = value
+                p.noise.theta_on = None       # re-sample per-pixel thresholds
+
+    def set_psf(self, value):
+        """Runtime optical-PSF sigma (px): scalar or per-env (N,) tensor. Requires a noise model."""
+        for p in self.procs:
+            if p.noise is not None:
+                p.noise.psf_sigma_rt = value
+
+    def set_noise(self, **params):
+        device = getattr(self.scene, "device", None)
+        pattern_fields = {"sigma_threshold", "on_off_ratio", "min_threshold",
+                          "hot_pixel_frac", "seed"}
+        for i, p in enumerate(self.procs):
+            if p.noise is None:
+                continue
+            for k, v in params.items():
+                if not hasattr(p.noise.cfg, k):
+                    raise AttributeError(f"DVSNoiseCfg has no field {k!r}")
+                if torch.is_tensor(v) and device is not None:
+                    v = v.to(device)
+                if k == "seed":
+                    v = int(v) + i            # per-camera seed offset
+                setattr(p.noise.cfg, k, v)
+            if pattern_fields & params.keys():
+                p.noise.theta_on = None       # re-sample fixed pattern next frame
+
     def reset(self, env_ids):
         """Flag the given envs to grab a fresh reference frame (post-reset)."""
         for proc in self.procs:

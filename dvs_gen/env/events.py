@@ -91,16 +91,20 @@ def initialize_stereo_cameras(
     rot1_scipy = Rotation.from_matrix(T_w_c1_np[:3, :3]).as_quat() 
     quat1 = np.array([rot1_scipy[3], rot1_scipy[0], rot1_scipy[1], rot1_scipy[2]])
 
-    # 3. Create Batched Tensors
-    pos0_tensor = torch.tensor([pos0] * num_envs, dtype=torch.float32, device=device)
+    # 3. Create batched tensors, offset by each env's origin
+    origins = env.scene.env_origins.to(device)                                   # (num_envs, 3)
+    pos0_tensor = torch.as_tensor(pos0, dtype=torch.float32, device=device) + origins
     quat0_tensor = torch.tensor([quat0] * num_envs, dtype=torch.float32, device=device)
-    
-    pos1_tensor = torch.tensor([pos1] * num_envs, dtype=torch.float32, device=device)
+
+    pos1_tensor = torch.as_tensor(pos1, dtype=torch.float32, device=device) + origins
     quat1_tensor = torch.tensor([quat1] * num_envs, dtype=torch.float32, device=device)
 
     # 4. Apply Poses via Isaac Lab Sensor API
     env.scene["cam0"].set_world_poses(pos0_tensor, quat0_tensor, convention = 'ros')
-    env.scene["cam1"].set_world_poses(pos1_tensor, quat1_tensor, convention = 'ros')
+    try:                                    # cam1 is optional
+        env.scene["cam1"].set_world_poses(pos1_tensor, quat1_tensor, convention = 'ros')
+    except KeyError:
+        pass
 
     try:                                    # anno cams are optional (may be removed for benchmarks)
         env.scene["cam0_anno"].set_world_poses(pos0_tensor, quat0_tensor, convention = 'ros')
@@ -124,7 +128,10 @@ def initialize_stereo_cameras(
     K_batched_1 = K_cam1.unsqueeze(0).repeat(num_envs, 1, 1)
     # 5. Apply to the camera
 
-    env.scene["cam1"].set_intrinsic_matrices(K_batched_1)
+    try:                                    # cam1 is optional
+        env.scene["cam1"].set_intrinsic_matrices(K_batched_1)
+    except KeyError:
+        pass
     env.scene["cam0"].set_intrinsic_matrices(K_batched_0)
 
     try:

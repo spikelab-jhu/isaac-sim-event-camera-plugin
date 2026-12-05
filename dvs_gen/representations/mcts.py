@@ -101,14 +101,3 @@ class TsGenerator:
                                                            events['p']]).T
         self.batch_update(event_batch)
         return self.get_ts()
-
-### USAGE: 
-# settings = {"shape": ts_shape, "delta_t": model_delta_t}
-# ts_gen = TsGenerator(settings=settings, device=device)
-# event_batch = torch.from_numpy(np.vstack([(events_t[prev_event_idx:current_event_idx] - events_t[0]) * 1e-6,
-#                                                            events['x'][prev_event_idx:current_event_idx],
-#                                                            events['y'][prev_event_idx:current_event_idx],
-#                                                            events['p'][prev_event_idx:current_event_idx]]).T).to(device)
-# if len(event_batch) > 0:
-#     ts_gen.batch_update(event_batch)
-# ts = ts_gen.get_ts()

@@ -11,7 +11,7 @@ HDF5 layout (one file ``env{env_id}_ep{episode_idx}.h5`` per environment)::
 
     /<camera_name>/x   uint16   (gzip)  pixel x
     /<camera_name>/y   uint16   (gzip)  pixel y
-    /<camera_name>/t   float64  (gzip)  timestamp (seconds)
+    /<camera_name>/t   float64  (gzip)  timestamp (seconds, ascending)
     /<camera_name>/p   int8     (gzip)  polarity  (+1 = ON, -1 = OFF)
 """
 import os
@@ -47,16 +47,17 @@ class GeneralDVSRecorder:
         x_np = xs.cpu().numpy().astype(np.uint16)
         y_np = ys.cpu().numpy().astype(np.uint16)
         p_np = ps.cpu().numpy().astype(np.int8)
+        t_arr = t.astype(np.float64) if isinstance(t, np.ndarray) else None   # per-event times, or None for a scalar t
 
         with self._lock:
             if e_np.size and e_np.min() == e_np.max():     # fast path: all events in one env (num_envs=1)
-                self._events[int(e_np[0])][camera_name].append(
-                    (x_np, y_np, np.full(x_np.shape, t, np.float64), p_np))
+                tt = t_arr if t_arr is not None else np.full(x_np.shape, t, np.float64)
+                self._events[int(e_np[0])][camera_name].append((x_np, y_np, tt, p_np))
             else:
                 for e in np.unique(e_np):                   # group by env, still array-wise (no per-event loop)
                     m = e_np == e
-                    self._events[int(e)][camera_name].append(
-                        (x_np[m], y_np[m], np.full(int(m.sum()), t, np.float64), p_np[m]))
+                    tt = t_arr[m] if t_arr is not None else np.full(int(m.sum()), t, np.float64)
+                    self._events[int(e)][camera_name].append((x_np[m], y_np[m], tt, p_np[m]))
 
     def flush_episode(self, env_id: int, episode_idx: int):
         """Flushes all cameras for a single environment to a single HDF5 file."""
@@ -82,6 +83,8 @@ class GeneralDVSRecorder:
                 ys = np.concatenate([c[1] for c in chunks]).astype(np.uint16)
                 ts = np.concatenate([c[2] for c in chunks]).astype(np.float64)
                 ps = np.concatenate([c[3] for c in chunks]).astype(np.int8)
+                order = np.argsort(ts, kind="stable")      # ascending time
+                xs, ys, ts, ps = xs[order], ys[order], ts[order], ps[order]
                 counts[cam_name] = int(xs.shape[0])
 
                 # Write each dataset in blocks rather than one monolithic

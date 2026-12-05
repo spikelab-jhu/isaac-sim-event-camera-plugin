@@ -201,6 +201,67 @@ def _splat_batch(img, dx, dy, imp, hw=1.0, beta=12.0):
     return out, holes
 
 
+def _splat_batch_z(img, dx, dy, z, hw=1.0):
+    """Batched z-buffer forward splat (``warp_mode="direct"``).
+
+    Each source pixel of ``img`` (M,C,H,W) moves by ``(dx, dy)``; each target takes the
+    colour of the nearest covering source (min ``z``, (M,H,W)). Returns ``out`` (M,C,H,W)
+    and ``holes`` (M,H,W)."""
+    import math
+    M, C, H, W = img.shape
+    dev = img.device
+    ys, xs = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing="ij")
+    xs = xs.float(); ys = ys.float()
+    tx = xs + dx; ty = ys + dy                         # (M,H,W) sub-pixel targets
+    x0 = torch.floor(tx).long(); y0 = torch.floor(ty).long()
+    HW = H * W
+    boff = (torch.arange(M, device=dev) * HW).view(M, 1, 1)     # per-batch index offset
+    zsrc = z.reshape(M, H, W)
+    INF = float("inf")
+    r = int(math.ceil(hw))
+    offs = [(ox, oy) for ox in range(1 - r, 1 + r) for oy in range(1 - r, 1 + r)]
+
+    def contrib(ox, oy):
+        """(idx, zc, valid) for footprint offset (ox, oy); ``zc`` is +inf outside the footprint."""
+        xx = x0 + ox; yy = y0 + oy
+        wgt = (1 - (tx - xx.float()).abs() / hw).clamp(min=0) * \
+              (1 - (ty - yy.float()).abs() / hw).clamp(min=0)
+        valid = (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H) & (wgt > 0)
+        idx = ((yy * W + xx).clamp(0, HW - 1) + boff).reshape(-1)
+        zc = torch.where(valid, zsrc, torch.full_like(zsrc, INF)).reshape(-1)
+        return idx, zc, valid.reshape(-1)
+
+    # pass 1: z-buffer = min covered source depth per target pixel
+    zbuf = torch.full((M * HW,), INF, device=dev)
+    for ox, oy in offs:
+        idx, zc, _ = contrib(ox, oy)
+        zbuf.scatter_reduce_(0, idx, zc, reduce="amin", include_self=True)
+
+    # pass 2: colour from the sources at the min depth
+    color = torch.zeros(C, M * HW, device=dev)
+    count = torch.zeros(M * HW, device=dev)
+    src = img.permute(1, 0, 2, 3).reshape(C, M * HW)
+    for ox, oy in offs:
+        idx, zc, valid = contrib(ox, oy)
+        win = (valid & (zc <= zbuf[idx] + 1e-6)).float()
+        color.index_add_(1, idx, src * win.unsqueeze(0))
+        count.index_add_(0, idx, win)
+    out = (color / count.clamp(min=1e-6)).reshape(C, M, H, W).permute(1, 0, 2, 3)
+    holes = (count < 0.5).reshape(M, H, W)
+    return out, holes
+
+
+def _sample_depth(z, pos):
+    """Bilinearly sample depth ``z`` (N,H,W) at pixel positions ``pos`` (N,H,W,2), ``[x, y]`` order."""
+    N, H, W = z.shape
+    gx = pos[..., 0] / (W - 1) * 2 - 1
+    gy = pos[..., 1] / (H - 1) * 2 - 1
+    grid = torch.stack((gx, gy), dim=-1)               # (N,H,W,2)
+    s = F.grid_sample(z.unsqueeze(1), grid, mode="bilinear",
+                      padding_mode="border", align_corners=True)
+    return s[:, 0]
+
+
 def dilate_mv(mv, radius=1):
     """Grow the larger-magnitude motion over its neighbourhood so a moving
     object's motion vector covers its own anti-aliased silhouette fringe.
@@ -230,7 +291,8 @@ def dilate_mv(mv, radius=1):
 
 def bidir_warp_gap(A, B, mvA, mvB, K, composite="b_primary",
                    depthA=None, depthB=None, hw=1.0, beta=12.0,
-                   fill_holes=True, covis_z=False, hole_fill=None, mv_dilate=0):
+                   fill_holes=True, covis_z=False, hole_fill=None, mv_dilate=0,
+                   warp_mode="softmax"):
     """Single-mv-per-gap bidirectional warp (the 125/250Hz-mv case).
 
     One real mv field per keyframe gap (the WHOLE-gap displacement, convention
@@ -245,10 +307,11 @@ def bidir_warp_gap(A, B, mvA, mvB, K, composite="b_primary",
     black (genuinely unknown — no colour is fabricated) unless ``hole_fill``
     supplies a constant.
 
-    Depth, when given, resolves COLLISIONS inside each splat: the importance
-    becomes ``1/depth`` so the nearer (foreground) source wins when several source
-    pixels land on the same target. Without depth the importance falls back to
-    displacement magnitude (fast-moving as a foreground proxy).
+    ``warp_mode`` sets how depth resolves collisions inside each splat:
+      * ``"softmax"``: softmax splatting with importance ``1/depth`` (displacement
+        magnitude without depth).
+      * ``"direct"``: z-buffer with depth interpolated between the two keyframes,
+        ``(1-t) z_A + t z_B`` (:func:`_splat_batch_z`); B-primary compositing.
 
     ``covis_z`` (needs depth): if True, the co-visible region is no longer "always
     B" — instead each keyframe's depth is warped alongside its colour and the
@@ -278,8 +341,9 @@ def bidir_warp_gap(A, B, mvA, mvB, K, composite="b_primary",
     Kn = K - 1
     Ai = A.permute(0, 3, 1, 2)                     # (N,C,H,W)
     Bi = B.permute(0, 3, 1, 2)
+    direct = (warp_mode == "direct")
     use_z = depthA is not None and depthB is not None
-    z_covis = use_z and covis_z
+    z_covis = use_z and covis_z and not direct
     if use_z:
         zA = depthA if depthA.dim() == 3 else depthA[..., 0]   # (N,H,W)
         zB = depthB if depthB.dim() == 3 else depthB[..., 0]
@@ -297,19 +361,37 @@ def bidir_warp_gap(A, B, mvA, mvB, K, composite="b_primary",
     Brep = Bi.unsqueeze(1).expand(N, Kn, Cc, H, W).reshape(M, Cc, H, W)
     dAx, dAy = dA[..., 0].reshape(M, H, W), dA[..., 1].reshape(M, H, W)
     dBx, dBy = dB[..., 0].reshape(M, H, W), dB[..., 1].reshape(M, H, W)
-    if use_z:
-        impA = impA0.unsqueeze(1).expand(N, Kn, H, W).reshape(M, H, W)
-        impB = impB0.unsqueeze(1).expand(N, Kn, H, W).reshape(M, H, W)
+    if direct:
+        # depth at time t, interpolated between the two keyframes
+        if use_z:
+            ys2, xs2 = torch.meshgrid(torch.arange(H, device=dev), torch.arange(W, device=dev), indexing="ij")
+            idxg = torch.stack((xs2.float(), ys2.float()), dim=-1)     # (H,W,2) [x,y]
+            posA2B = idxg.unsqueeze(0) - mvA                           # A pixel's match in B
+            posB2A = idxg.unsqueeze(0) + mvB                           # B pixel's match in A
+            zB_at_A = _sample_depth(zB, posA2B)                        # (N,H,W)
+            zA_at_B = _sample_depth(zA, posB2A)
+            fsK = fs.view(1, Kn, 1, 1)                                 # (1,Kn,1,1)
+            zA_M = ((1 - fsK) * zA.unsqueeze(1) + fsK * zB_at_A.unsqueeze(1)).reshape(M, H, W)
+            zB_M = ((1 - fsK) * zA_at_B.unsqueeze(1) + fsK * zB.unsqueeze(1)).reshape(M, H, W)
+        else:
+            zA_M = -torch.sqrt(dAx ** 2 + dAy ** 2)                    # no depth: larger motion = nearer
+            zB_M = -torch.sqrt(dBx ** 2 + dBy ** 2)
+        wA, hA = _splat_batch_z(Arep, dAx, dAy, zA_M, hw=hw)          # (M,C,H,W),(M,H,W)
+        wB, hB = _splat_batch_z(Brep, dBx, dBy, zB_M, hw=hw)
     else:
-        impA = torch.sqrt(dAx ** 2 + dAy ** 2)
-        impB = torch.sqrt(dBx ** 2 + dBy ** 2)
-    wA_, hA = _splat_batch(Arep, dAx, dAy, impA, hw=hw, beta=beta)   # (M,Cc,H,W),(M,H,W)
-    wB_, hB = _splat_batch(Brep, dBx, dBy, impB, hw=hw, beta=beta)
-    if z_covis:
-        wA, wzA = wA_[:, :C], wA_[:, C]           # warped colour + warped depth
-        wB, wzB = wB_[:, :C], wB_[:, C]
-    else:
-        wA, wB = wA_, wB_
+        if use_z:
+            impA = impA0.unsqueeze(1).expand(N, Kn, H, W).reshape(M, H, W)
+            impB = impB0.unsqueeze(1).expand(N, Kn, H, W).reshape(M, H, W)
+        else:
+            impA = torch.sqrt(dAx ** 2 + dAy ** 2)
+            impB = torch.sqrt(dBx ** 2 + dBy ** 2)
+        wA_, hA = _splat_batch(Arep, dAx, dAy, impA, hw=hw, beta=beta)   # (M,Cc,H,W),(M,H,W)
+        wB_, hB = _splat_batch(Brep, dBx, dBy, impB, hw=hw, beta=beta)
+        if z_covis:
+            wA, wzA = wA_[:, :C], wA_[:, C]       # warped colour + warped depth
+            wB, wzB = wB_[:, :C], wB_[:, C]
+        else:
+            wA, wB = wA_, wB_
     only_a = ((~hA) & hB).unsqueeze(1)            # (M,1,H,W)
     neither = (hA & hB).unsqueeze(1)
     m = wB.clone()                                # default: co-visible + B-only -> B (primary)
@@ -319,7 +401,14 @@ def bidir_warp_gap(A, B, mvA, mvB, K, composite="b_primary",
         m = torch.where(only_a, wA, m)            # B's disocclusion hole -> fill from A
     # double-occlusion: black by default (unknown, no fabrication); or a constant
     # ``hole_fill`` (e.g. the background level) so holes vanish on a uniform backdrop.
-    fill = torch.zeros_like(m) if hole_fill is None else torch.full_like(m, float(hole_fill))
+    if hole_fill is None:
+        fill = torch.zeros_like(m)
+    elif isinstance(hole_fill, (list, tuple)):          # per-channel color
+        fill = torch.zeros_like(m)
+        for c in range(min(len(hole_fill), m.shape[1])):
+            fill[:, c] = float(hole_fill[c])
+    else:
+        fill = torch.full_like(m, float(hole_fill))     # scalar
     m = torch.where(neither, fill, m)
     m = m.reshape(N, Kn, C, H, W).permute(0, 1, 3, 4, 2)        # (N,Kn,H,W,C)
     outs = [m[:, i] for i in range(Kn)]

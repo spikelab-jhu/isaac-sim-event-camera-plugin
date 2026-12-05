@@ -97,31 +97,6 @@ class MySceneCfg(InteractiveSceneCfg):
         ),
     )
 
-        # DroppedObject = RigidObjectCfg(
-        # prim_path="{ENV_REGEX_NS}/DroppedObject",
-        # spawn = sim_utils.CylinderCfg(
-        #         radius   = 0.05,
-        #         height   = 0.2,
-        #         rigid_props = sim_utils.RigidBodyPropertiesCfg(
-        #             rigid_body_enabled         = True,
-        #             kinematic_enabled          = False,    # ✅ dynamic body
-        #             disable_gravity            = False,
-        #             enable_gyroscopic_forces   = True,
-        #             max_depenetration_velocity = 1.0,
-        #         ),
-        #         mass_props = sim_utils.MassPropertiesCfg(
-        #             mass = 10.0,                           # ✅ heavier — won't move when hit
-        #         ),
-        #         collision_props = sim_utils.CollisionPropertiesCfg(
-        #             collision_enabled = True,              # ✅ explicit
-        #             contact_offset    = 0.02,              # ✅ contact detection margin
-        #             rest_offset       = 0.001,             # ✅ must be < contact_offset
-        #         ),
-        #         visual_material = sim_utils.PreviewSurfaceCfg(
-        #             diffuse_color=(0.8, 0.1, 0.1)
-        #         ),
-        #     ),
-        #     init_state = RigidObjectCfg.InitialStateCfg(pos=(1.5, 0.0, 0.05)),)
     DroppedObject: RigidObjectCfg = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/DroppedObject",
         spawn=sim_utils.UsdFileCfg(

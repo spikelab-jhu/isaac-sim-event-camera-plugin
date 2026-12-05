@@ -8,14 +8,16 @@
     <a href="https://isaac-sim.github.io/IsaacLab/"><img src="https://img.shields.io/badge/Built%20for-Isaac%20Sim-76b900?logo=nvidia&logoColor=white" alt="Built for Isaac Sim"></a>
   </p>
   <p>
-    <a href="https://indexss.github.io">Linli Shi</a> &nbsp;&nbsp; <a href="mailto:rzhan158@jh.edu">Ruijun (Rex) Zhang</a><br>
+    <a href="https://indexss.github.io">Linli Shi</a> &nbsp;&nbsp; <a href="mailto:rzhan158@jh.edu">Ruijun (Rex) Zhang</a> &nbsp;&nbsp; <a href="https://zhengtianjin.github.io/">Ziyue Zheng</a><br>
     Advised by <a href="https://ziyunclaudewang.github.io/">Prof. Ziyun (Claude) Wang</a><br>
-    SPIKE Lab @ Johns Hopkins University
+    <a href="https://spike-lab.org/index.html">SPIKE Lab</a> @ Johns Hopkins University
   </p>
 </div>
 
 ## 📰 News
 
+- **[2026-12]** 🤖 A robot arm trained only on EVIS events catches thrown balls, and the same policy runs on a real robot with a real event camera. Watch the [video](https://github.com/spikelab-jhu/isaac-sim-event-camera-plugin/releases/download/v1.1/EVIS_video_sub.mp4) and read our updated [technical report](https://arxiv.org/abs/2607.08098) for more details.
+- **[2026-12]** ✨ v1.1: New features: multiple events per threshold crossing, timestamp jitter, and per-env threshold and noise randomization.
 - **[2026-07]** 📄 We released a [technical report](https://arxiv.org/abs/2607.08098), check it out!
 - **[2026-07]** ✨ v1.0: New features: HDR support, multiple sensor noise models, motion blur, anti-aliasing control, and a PyTorch dataloader for easy downstream-task training. Read our [technical report](https://arxiv.org/abs/2607.08098) for more details.
 
@@ -46,6 +48,8 @@ This extension saves rendering cost by rendering sparse keyframes and warping th
 
 ## 🚀 Quickstart
 
+> **Requirements:** Isaac Sim 5.1 and Isaac Lab with the `isaaclab` extension 0.54.x (`AppLauncher` with the `--enable_cameras` flag). Newer Isaac Lab versions, where `AppLauncher` is deprecated in favor of `launch_simulation` and `--enable_cameras` is removed, are not supported yet; we are working on support for them.
+>
 > `python` means the Isaac Sim Python. If you don't use a virtual python environment, replace `python` with `${ISAACLAB}/isaaclab.sh -p` in every command below.
 
 ```bash
@@ -55,7 +59,7 @@ python -m pip install -e .        # add --no-deps so Isaac's own numpy/torch are
 One command — drop an object, render at 125 Hz, warp to 1000 Hz, emit events, and write RGB + event videos to `/tmp/dvs_quickstart`:
 
 ```bash
-python examples/quickstart.py --margin 20 --enable_cameras --kit_args "--ext-folder $PWD/extension --enable dvs_preview"
+python examples/quickstart.py --enable_cameras --kit_args "--ext-folder $PWD/extension --enable dvs_preview"
 ```
 
 ### Example: migrate an RGB camera to an event camera
@@ -107,15 +111,19 @@ from dvs_gen import DVSCamera, DVSCameraCfg, DVSEnvCfg     # Isaac-side
 from dvs_gen import GeneralDVSRecorder, BatchedMultiCamProcessor, bidir_warp_gap  # pure core
 ```
 
-- **`DVSCameraCfg`** — drop-in `CameraCfg` preset that auto-requests the annotators the event-camera pipeline needs (`HdrColor`, `rgb`, `motion_vectors`, `distance_to_image_plane`) and carries the contrast `threshold` (read by `from_scene` unless overridden).
+- **`DVSCameraCfg`** — drop-in `CameraCfg` preset that auto-requests the annotators the event-camera pipeline needs (`rgb`, `HdrColor` when `event_source="hdr"`, and `motion_vectors` and `distance_to_image_plane` when `enable_warp=True`) and carries the contrast `threshold` (read by `from_scene` unless overridden).
   - **HDR events** — set the `event_source` field on your `DVSCameraCfg` (in your scene cfg). Defaults to `"hdr"`: events come from the renderer's **linear** `HdrColor` buffer, so `log(intensity)` matches real DVS physics (pixels respond to linear light, not the ISP's gamma/tone-mapped `rgb`). Set `event_source="ldr"` for the tone-mapped `rgb` instead.
+  - **Multiple events per crossing** — a pixel fires `floor(|ΔL| / threshold)` events per frame and its reference steps by the same number of thresholds. The `max_events` field caps events per pixel per frame (default `9`, `0` = no cap); override it with `DVSCamera.from_scene(max_events=...)`.
+  - **Timestamp jitter** — the `time_jitter` field (default `True`) spreads each frame's events uniformly over the frame interval instead of stamping them all at the frame time. Override it with `DVSCamera.from_scene(time_jitter=...)`.
+  - **Warp collision mode** — when several source pixels warp onto the same target pixel, the `warp_mode` field decides how depth resolves it. `"softmax"` (default) is a depth-weighted blend (softmax splatting). `"direct"` is a z-buffer that keeps the nearest source's color, with depth interpolated between the two keyframes. Set it on the cfg or via `DVSCamera.from_scene(warp_mode=...)`.
   - **Sensor noise** — real event cameras are noisy; set the `noise` field to a `DVSNoiseCfg` to add it (default `None` = ideal clean model). Models 
     - per-pixel threshold mismatch (`sigma_threshold`, `on_off_ratio`), 
     - leak events (`leak_rate_hz`), 
-    - shot events ( `shot_rate_hz`, denser in the dark), 
+    - shot events (`shot_rate_hz`, denser in the dark), 
     - hot pixels (`hot_pixel_frac`, `hot_pixel_rate_hz`), 
-    - refractory  time (`refractory_s`),
-    -  intensity-dependent photoreceptor bandwidth (`cutoff_hz`, `bandwidth_floor`; a low-pass so dark pixels respond slower — `0` = off); 
+    - refractory time (`refractory_s`),
+    - intensity-dependent photoreceptor bandwidth (`cutoff_hz`, `bandwidth_floor`; a low-pass so dark pixels respond slower — `0` = off),
+    - optical PSF (`psf_sigma`, Gaussian blur in pixels on the linear intensity before the log — `0` = off);
   
     `seed` makes it reproducible. Each camera reads its **own** `noise`, so different cameras can have different noise (or one noisy, one clean):
 
@@ -133,7 +141,16 @@ from dvs_gen import GeneralDVSRecorder, BatchedMultiCamProcessor, bidir_warp_gap
     # MotionBlurCfg(exposure_ms=20.0, feed_events=False) -> sharp events + blurred video only
     ```
 
-- **`DVSCamera`** — runtime bundle of the stereo cameras + per-camera event processors + recorder. `from_scene(...)`, `snapshot()`, `warp_and_process(...)`, `process(...)`, `reset(...)`, `flush(...)`. The warp batches **all cameras and all envs into a single** `bidir_warp_gap` call.
+- **`DVSCamera`** — runtime bundle of the stereo cameras + per-camera event processors + recorder. `from_scene(...)`, `snapshot()`, `warp_and_process(...)`, `process(...)`, `reset(...)`, `flush(...)`. The warp batches **all cameras and all envs into a single** `bidir_warp_gap` call. `cam1` is optional, so monocular rigs work too.
+  - **Per-env randomization** — each parallel env gets its own threshold-mismatch pattern and hot-pixel map. Change parameters at runtime, as a scalar or a per-env tensor, e.g. at every reset:
+
+    ```python
+    dvs.set_threshold(thr)                                   # contrast threshold, scalar or (num_envs, 1, 1)
+    dvs.set_noise(sigma_threshold=s, leak_rate_hz=r, seed=k) # any DVSNoiseCfg field, scalar or (num_envs, 1, 1); seed is an int
+    dvs.set_psf(sigma)                                       # optical PSF sigma (px), scalar or (num_envs,)
+    ```
+
+    `examples/gendata/gen_data.py` shows the full loop.
   - **Anti-aliasing** — `from_scene(..., antialiasing="Off")` (the default) sets the RTX AA mode globally. Keep it `"Off"` with the warp: Isaac's default DLSS softens silhouette edges that then warp poorly and add ghosting/spurious events. Options: `"Off"`/`"FXAA"`/`"DLSS"`/`"TAA"`/`"DLAA"`, or `None` to leave it untouched.
 - **`DVSEnvCfg`** — a minimal, runnable env (one stereo pair, one dropped YCB object, randomized dome).
 
@@ -189,6 +206,7 @@ python scripts/simulate_warp.py --num_envs 1 --render_hz 50 --warp 8 --max_episo
 | Script                       | Purpose                                                      |
 | ---------------------------- | ------------------------------------------------------------ |
 | `examples/quickstart.py`     | minimal end-to-end demo (sim → warp → events → video)        |
+| `examples/gendata/gen_data.py` | parallel data generation with per-env, per-episode threshold and noise |
 | `scripts/simulate_warp.py`   | full data-gen showcase: stereo, episodes, annotations, real-time report |
 | `scripts/visualize_rgb.py`   | stack the synthesised stereo RGB streams into one video      |
 | `scripts/visualize_event.py` | bin recorded events into a stereo event video                |
@@ -218,13 +236,13 @@ dvs_gen/                       # repo root
 │   ├── representations/   event-frame representations + dataloader
 │   └── data/        bundled YCB USD objects, dome textures, stereo.yaml
 ├── scripts/         simulate_warp · visualize_rgb/event · process_ycb
-├── examples/        quickstart.py
+├── examples/        quickstart.py · gendata/gen_data.py
 └── extension/       dvs_preview — optional GUI live-event-preview Kit extension
 ```
 
 ## Output format
 
-One HDF5 file per (env, episode): `env{e}_ep{ep}.h5`, with a group per camera (`DVS/cam0`, `DVS/cam1`) holding datasets `x` (uint16), `y` (uint16), `t` (float64 seconds), `p` (int8, +1 = ON / −1 = OFF).
+One HDF5 file per (env, episode): `env{e}_ep{ep}.h5`, with a group per camera (`DVS/cam0`, `DVS/cam1`) holding datasets `x` (uint16), `y` (uint16), `t` (float64 seconds of simulation time, ascending), `p` (int8, +1 = ON / −1 = OFF).
 
 
 
@@ -275,8 +293,8 @@ MIT — see [LICENSE](LICENSE).
 
 <div align="center">
   <br>
-  <a href="https://github.com/spikelab-jhu">
+  <a href="https://spike-lab.org/index.html">
     <img src="./resources/compressed/lab_log.png" alt="SPIKE Lab" width="100">
   </a>
-  <p><sub>Developed by <strong>SPIKE Lab</strong>, Johns Hopkins University</sub></p>
+  <p><sub>Developed by <a href="https://spike-lab.org/index.html"><strong>SPIKE Lab</strong></a>, Johns Hopkins University</sub></p>
 </div>

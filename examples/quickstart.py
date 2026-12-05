@@ -17,16 +17,18 @@ import os
 
 parser = argparse.ArgumentParser(description="dvs_gen quickstart: sim -> warp -> events -> video")
 parser.add_argument("--render_hz", type=float, default=125, help="keyframe render rate (= sim dt)")
-parser.add_argument("--warp", type=int, default=8, help="warp multiplier K (events at render_hz*K)")
+parser.add_argument("--warp", type=int, default=8, help="warp multiplier K (events at render_hz*K); 1 = no warp")
 parser.add_argument("--keyframes", type=int, default=120, help="number of keyframes to simulate")
 parser.add_argument("--dir", type=str, default="/tmp/dvs_quickstart")
-parser.add_argument("--margin", type=int, nargs="+", default=[0],
+parser.add_argument("--margin", type=int, nargs="+", default=[80],
                     help="over-render this many pixels per side then crop them off "
                          "(1 value = all sides; 4 values = left right top bottom)")
 parser.add_argument("--event_source", default=None, choices=["ldr", "hdr"],
                     help="OVERRIDE the config's camera event_source. Default: follow the config "
                          "(set DVSCameraCfg.event_source='hdr' to run the whole pipeline on the "
                          "linear HDR buffer; RGB video tone-mapped for display).")
+parser.add_argument("--warp_mode", default="direct", choices=["softmax", "direct"],
+                    help="warp collision mode: 'direct' (nearest-depth z-buffer) or 'softmax' (depth-weighted blend)")
 
 from isaaclab.app import AppLauncher
 
@@ -118,7 +120,8 @@ def main():
     env = ManagerBasedRLEnv(cfg=cfg)
 
     # 2. One object bundles the stereo cameras + event processors + recorder.
-    dvs = DVSCamera.from_scene(env.scene, ["cam0", "cam1"], out_dir=args.dir, margin=margin)
+    dvs = DVSCamera.from_scene(env.scene, ["cam0", "cam1"], out_dir=args.dir, margin=margin,
+                               warp_mode=args.warp_mode)
 
     # Stereo RGB video writer: cam0 | cam1 side-by-side (20x slow-mo to be watchable).
     W, H = W0, H0                                     # cropped (output) size

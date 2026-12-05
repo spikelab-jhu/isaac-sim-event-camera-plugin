@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dvs_gen"
-version = "0.1.0"
+version = "1.1.0"
 description = "DVS (event camera) data generation in Isaac Lab, accelerated by motion-vector frame interpolation"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,7 +35,7 @@ full = [
 ]
 
 [project.urls]
-Repository = "https://github.com/spikelab-jhu/object_dvs_generator"
+Repository = "https://github.com/spikelab-jhu/isaac-sim-event-camera-plugin"
 
 [tool.setuptools.packages.find]
 include = ["dvs_gen*"]
